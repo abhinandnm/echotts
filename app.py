@@ -1,8 +1,11 @@
 import base64
 import hmac
 import io
+import json
 import os
 import threading
+import urllib.error
+import urllib.request
 import wave
 from pathlib import Path
 
@@ -38,6 +41,19 @@ MAX_CONCURRENT_TTS = max(1, int(os.environ.get("MAX_CONCURRENT_TTS", "2")))
 
 KOKORO_MODEL_ENV = os.environ.get("KOKORO_MODEL", "").strip()
 KOKORO_VOICES_ENV = os.environ.get("KOKORO_VOICES", "voices-v1.0.bin").strip()
+
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_TTS_MODEL = os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts").strip()
+_GEMINI_VOICES = [
+    "gemini:Kore",
+    "gemini:Aoede",
+    "gemini:Leda",
+    "gemini:Zephyr",
+    "gemini:Puck",
+    "gemini:Charon",
+    "gemini:Fenrir",
+    "gemini:Orus",
+]
 
 _KOKORO_DEFAULT_VOICES = [
     "af_heart",
@@ -116,8 +132,81 @@ def _list_kokoro_voices():
     return list(_KOKORO_DEFAULT_VOICES)
 
 
+def _list_gemini_voices():
+    return list(_GEMINI_VOICES) if GEMINI_API_KEY else []
+
+
+def _is_gemini_voice(voice_name):
+    return voice_name.startswith("gemini:")
+
+
+def _synthesize_gemini_wav_bytes(text, voice_name):
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY is not configured in .env")
+    gemini_voice = voice_name.split(":", 1)[1].strip() or "Kore"
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_TTS_MODEL}:generateContent"
+    )
+    payload = {
+        "contents": [{"parts": [{"text": text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {
+                        "voiceName": gemini_voice,
+                    }
+                }
+            },
+        },
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": GEMINI_API_KEY,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        err_detail = e.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(f"Gemini TTS HTTP {e.code}: {err_detail}") from e
+
+    candidates = body.get("candidates") or []
+    parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+    inline = next((p.get("inlineData") for p in parts if p.get("inlineData")), None)
+    if not inline or not inline.get("data"):
+        raise RuntimeError("Gemini TTS returned no audio data")
+
+    raw_bytes = base64.b64decode(inline["data"])
+    mime = (inline.get("mimeType") or "").lower()
+    if "wav" in mime:
+        return raw_bytes
+
+    # Wrap raw 24kHz 16-bit mono PCM in a WAV header
+    sample_rate = 24000
+    if "rate=" in mime:
+        try:
+            sample_rate = int(mime.split("rate=", 1)[1].split(";", 1)[0].strip())
+        except ValueError:
+            pass
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(raw_bytes)
+    buf.seek(0)
+    return buf.getvalue()
+
+
 def _list_available_voices():
-    return _list_kokoro_voices() + _list_piper_voices()
+    return _list_gemini_voices() + _list_kokoro_voices() + _list_piper_voices()
 
 
 def _is_kokoro_voice(voice_name):
@@ -156,6 +245,9 @@ def _synthesize_wav_bytes(text, voice_name=None, speed=1.0):
     name = (voice_name or DEFAULT_VOICE).strip()
     if "/" in name or "\\" in name or ".." in name:
         raise ValueError("Invalid voice name")
+
+    if _is_gemini_voice(name):
+        return _synthesize_gemini_wav_bytes(text, name)
 
     clamped_speed = max(0.5, min(2.0, float(speed or 1.0)))
 
@@ -210,7 +302,9 @@ def create_app():
 
     # Pre-warm default voice once at startup if model file exists
     try:
-        if _is_kokoro_voice(DEFAULT_VOICE):
+        if _is_gemini_voice(DEFAULT_VOICE):
+            pass
+        elif _is_kokoro_voice(DEFAULT_VOICE):
             _get_kokoro()
         elif (MODELS_DIR / f"{DEFAULT_VOICE}.onnx").is_file():
             _get_piper_voice(DEFAULT_VOICE)
@@ -230,6 +324,8 @@ def create_app():
         return jsonify({
             "status": "ok",
             "service": "EchoTTS",
+            "gemini_available": bool(GEMINI_API_KEY),
+            "gemini_model": GEMINI_TTS_MODEL if GEMINI_API_KEY else None,
             "kokoro_available": _kokoro_available(),
             "default_voice": DEFAULT_VOICE,
             "loaded_voices": loaded,
