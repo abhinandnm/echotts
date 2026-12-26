@@ -1,7 +1,6 @@
 # EchoTTS
 
 Self-hosted, commercial-friendly TTS API powered by **Piper (`en_US-ljspeech-medium`)**.
-Built as a private backup for **CV Dost** (Edge TTS → EchoTTS → subtitles).
 
 - **Voice model:** `en_US-ljspeech-medium` (trained on LJ Speech dataset — Public Domain / CC0)
 - **Engine:** Piper (`GPL-3.0`) running behind an isolated HTTP API (no temp files, in-memory WAV output)
@@ -48,7 +47,7 @@ sudo systemctl status echotts --no-pager
 ## 3. EC2 Security Group Lockdown
 
 In AWS Console → EC2 → Security Groups (for the **EchoTTS** instance):
-- Add **Inbound Rule**: Custom TCP, Port **`8001`**, Source = **CV Dost EC2's private IP (`/32`)** or Security Group ID.
+- Add **Inbound Rule**: Custom TCP, Port **`8001`**, Source = **your client server's private IP (`/32`)** or Security Group ID.
 - **Do NOT** open port `8001` to `0.0.0.0/0`.
 
 ## 4. API Endpoints
@@ -64,7 +63,7 @@ In AWS Console → EC2 → Security Groups (for the **EchoTTS** instance):
       -d '{"text": "Hello from EchoTTS!", "speed": 1.0}' \
       --output test.wav
     ```
-  - Base64 JSON response (easy for CV Dost):
+  - Base64 JSON response:
     ```json
     {"text": "Hello from EchoTTS!", "format": "base64"}
     ```

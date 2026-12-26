@@ -1,5 +1,5 @@
 [Unit]
-Description=EchoTTS — Piper Voice Backup API
+Description=EchoTTS — Self-Hosted Piper TTS API
 After=network.target
 
 [Service]
