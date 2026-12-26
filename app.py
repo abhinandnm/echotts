@@ -13,30 +13,131 @@ try:
     from piper import PiperVoice
     from piper.config import SynthesisConfig
 except ImportError:
-    from piper import PiperVoice
-    SynthesisConfig = None
+    try:
+        from piper import PiperVoice
+        SynthesisConfig = None
+    except ImportError:
+        PiperVoice = None
+        SynthesisConfig = None
+
+try:
+    import soundfile as sf
+    from kokoro_onnx import Kokoro
+except ImportError:
+    Kokoro = None
+    sf = None
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 MODELS_DIR = (BASE_DIR / os.environ.get("MODELS_DIR", "models")).resolve()
-DEFAULT_VOICE = os.environ.get("DEFAULT_VOICE", "en_US-ljspeech-medium").strip()
+DEFAULT_VOICE = os.environ.get("DEFAULT_VOICE", "af_heart").strip()
 API_KEY = os.environ.get("ECHOTTS_API_KEY", "").strip()
 MAX_TEXT_CHARS = int(os.environ.get("MAX_TEXT_CHARS", "1500"))
 MAX_CONCURRENT_TTS = max(1, int(os.environ.get("MAX_CONCURRENT_TTS", "2")))
 
+KOKORO_MODEL_ENV = os.environ.get("KOKORO_MODEL", "").strip()
+KOKORO_VOICES_ENV = os.environ.get("KOKORO_VOICES", "voices-v1.0.bin").strip()
+
+_KOKORO_DEFAULT_VOICES = [
+    "af_heart",
+    "af_bella",
+    "af_sarah",
+    "af_nicole",
+    "af_sky",
+    "am_adam",
+    "am_michael",
+    "bf_emma",
+    "bf_isabella",
+    "bm_george",
+    "bm_lewis",
+]
+
 _tts_semaphore = threading.Semaphore(MAX_CONCURRENT_TTS)
 _voices_lock = threading.Lock()
 _loaded_voices = {}
+_kokoro_instance = None
+
+
+def _find_kokoro_paths():
+    if KOKORO_MODEL_ENV:
+        model_path = (BASE_DIR / KOKORO_MODEL_ENV).resolve()
+    else:
+        fp32 = MODELS_DIR / "kokoro-v1.0.onnx"
+        int8 = MODELS_DIR / "kokoro-v1.0.int8.onnx"
+        model_path = fp32 if fp32.is_file() else int8
+    voices_path = MODELS_DIR / KOKORO_VOICES_ENV
+    if not voices_path.is_file():
+        voices_path = (BASE_DIR / KOKORO_VOICES_ENV).resolve()
+    if model_path.is_file() and voices_path.is_file():
+        return model_path, voices_path
+    return None, None
+
+
+def _kokoro_available():
+    model_path, voices_path = _find_kokoro_paths()
+    return Kokoro is not None and sf is not None and model_path is not None and voices_path is not None
+
+
+def _get_kokoro():
+    global _kokoro_instance
+    with _voices_lock:
+        if _kokoro_instance is not None:
+            return _kokoro_instance
+        if Kokoro is None or sf is None:
+            raise RuntimeError("kokoro-onnx and soundfile are not installed")
+        model_path, voices_path = _find_kokoro_paths()
+        if not model_path or not voices_path:
+            raise FileNotFoundError(
+                f"Kokoro model files not found in {MODELS_DIR} "
+                "(run scripts/download_kokoro.sh)"
+            )
+        _kokoro_instance = Kokoro(str(model_path), str(voices_path))
+        return _kokoro_instance
+
+
+def _list_piper_voices():
+    if not MODELS_DIR.is_dir():
+        return []
+    return sorted(
+        p.stem for p in MODELS_DIR.glob("*.onnx")
+        if p.is_file() and not p.name.startswith("kokoro-")
+    )
+
+
+def _list_kokoro_voices():
+    if not _kokoro_available():
+        return []
+    if _kokoro_instance is not None:
+        try:
+            return sorted(_kokoro_instance.get_voices())
+        except Exception:
+            pass
+    return list(_KOKORO_DEFAULT_VOICES)
 
 
 def _list_available_voices():
-    if not MODELS_DIR.is_dir():
-        return []
-    return sorted(p.stem for p in MODELS_DIR.glob("*.onnx") if p.is_file())
+    return _list_kokoro_voices() + _list_piper_voices()
 
 
-def _get_voice(voice_name):
+def _is_kokoro_voice(voice_name):
+    if not _kokoro_available():
+        return False
+    if voice_name in _list_kokoro_voices():
+        return True
+    # Common Kokoro voice naming: <lang><gender>_<name>, e.g. af_heart, am_michael
+    return len(voice_name) > 3 and voice_name[2] == "_" and not (MODELS_DIR / f"{voice_name}.onnx").is_file()
+
+
+def _kokoro_lang_for_voice(voice_name):
+    if voice_name.startswith(("bf_", "bm_")):
+        return "en-gb"
+    return "en-us"
+
+
+def _get_piper_voice(voice_name):
+    if PiperVoice is None:
+        raise RuntimeError("piper-tts is not installed")
     name = (voice_name or DEFAULT_VOICE).strip()
     if "/" in name or "\\" in name or ".." in name:
         raise ValueError("Invalid voice name")
@@ -52,8 +153,29 @@ def _get_voice(voice_name):
 
 
 def _synthesize_wav_bytes(text, voice_name=None, speed=1.0):
-    voice = _get_voice(voice_name)
-    length_scale = 1.0 / max(0.5, min(2.0, float(speed or 1.0)))
+    name = (voice_name or DEFAULT_VOICE).strip()
+    if "/" in name or "\\" in name or ".." in name:
+        raise ValueError("Invalid voice name")
+
+    clamped_speed = max(0.5, min(2.0, float(speed or 1.0)))
+
+    if _is_kokoro_voice(name):
+        kokoro = _get_kokoro()
+        lang = _kokoro_lang_for_voice(name)
+        with _tts_semaphore:
+            samples, sample_rate = kokoro.create(
+                text,
+                voice=name,
+                speed=clamped_speed,
+                lang=lang,
+            )
+        buf = io.BytesIO()
+        sf.write(buf, samples, sample_rate, format="WAV")
+        buf.seek(0)
+        return buf.getvalue()
+
+    voice = _get_piper_voice(name)
+    length_scale = 1.0 / clamped_speed
 
     buf = io.BytesIO()
     with _tts_semaphore:
@@ -88,8 +210,10 @@ def create_app():
 
     # Pre-warm default voice once at startup if model file exists
     try:
-        if (MODELS_DIR / f"{DEFAULT_VOICE}.onnx").is_file():
-            _get_voice(DEFAULT_VOICE)
+        if _is_kokoro_voice(DEFAULT_VOICE):
+            _get_kokoro()
+        elif (MODELS_DIR / f"{DEFAULT_VOICE}.onnx").is_file():
+            _get_piper_voice(DEFAULT_VOICE)
     except Exception as e:
         print(f"[EchoTTS] Warning: failed to preload '{DEFAULT_VOICE}': {e}")
 
@@ -100,11 +224,15 @@ def create_app():
     @app.route("/health", methods=["GET"])
     def health():
         available = _list_available_voices()
+        loaded = sorted(_loaded_voices.keys())
+        if _kokoro_instance is not None:
+            loaded = ["kokoro"] + loaded
         return jsonify({
             "status": "ok",
             "service": "EchoTTS",
+            "kokoro_available": _kokoro_available(),
             "default_voice": DEFAULT_VOICE,
-            "loaded_voices": sorted(_loaded_voices.keys()),
+            "loaded_voices": loaded,
             "available_voices": available,
         }), 200
 
