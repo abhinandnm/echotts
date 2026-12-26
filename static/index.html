@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EchoTTS — Local Piper Voice Service</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --card: #171a21;
+      --border: #262b36;
+      --text: #eef1f6;
+      --muted: #8b95a7;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --error: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      padding: 20px;
+    }
+    .card {
+      width: 100%;
+      max-width: 620px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+    }
+    h1 { margin: 0 0 6px; font-size: 1.4rem; }
+    p.sub { margin: 0 0 18px; color: var(--muted); font-size: 0.92rem; }
+    label { display: block; font-size: 0.85rem; color: var(--muted); margin: 12px 0 6px; }
+    textarea, input, select {
+      width: 100%;
+      background: #0d1016;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 0.95rem;
+      outline: none;
+    }
+    textarea:focus, input:focus, select:focus { border-color: var(--accent); }
+    textarea { min-height: 120px; resize: vertical; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .actions { display: flex; gap: 10px; margin-top: 16px; }
+    button {
+      flex: 1;
+      border: 0;
+      border-radius: 8px;
+      padding: 11px 16px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      background: var(--accent);
+      color: #fff;
+    }
+    button:hover { background: var(--accent-hover); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button.secondary { background: #262b36; color: var(--text); flex: 0 0 auto; }
+    audio { width: 100%; margin-top: 16px; display: none; }
+    .status { margin-top: 12px; font-size: 0.86rem; color: var(--muted); }
+    .status.error { color: var(--error); }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>EchoTTS</h1>
+    <p class="sub">Self-hosted Piper TTS API (LJSpeech · Commercial-friendly CC0 voice)</p>
+
+    <label for="text">Text to speak</label>
+    <textarea id="text" placeholder="Type something for EchoTTS to speak...">Hello! Welcome to your mock interview. Could you briefly introduce yourself and walk me through your recent projects?</textarea>
+
+    <div class="row">
+      <div>
+        <label for="voice">Voice</label>
+        <select id="voice">
+          <option value="en_US-ljspeech-medium">en_US-ljspeech-medium</option>
+        </select>
+      </div>
+      <div>
+        <label for="speed">Speed (<span id="speed-val">1.0</span>x)</label>
+        <input id="speed" type="range" min="0.7" max="1.4" step="0.05" value="1.0" />
+      </div>
+    </div>
+
+    <label for="api-key">API Key (optional if disabled on server)</label>
+    <input id="api-key" type="password" placeholder="X-API-Key header value" />
+
+    <div class="actions">
+      <button id="speak-btn">Generate Speech</button>
+      <a id="download-link" style="display:none; text-decoration:none;">
+        <button type="button" class="secondary">Download WAV</button>
+      </a>
+    </div>
+
+    <audio id="player" controls></audio>
+    <div id="status" class="status">Ready.</div>
+  </main>
+
+  <script>
+    const textEl = document.getElementById("text");
+    const voiceEl = document.getElementById("voice");
+    const speedEl = document.getElementById("speed");
+    const speedVal = document.getElementById("speed-val");
+    const keyEl = document.getElementById("api-key");
+    const speakBtn = document.getElementById("speak-btn");
+    const player = document.getElementById("player");
+    const statusEl = document.getElementById("status");
+    const dlLink = document.getElementById("download-link");
+    let currentUrl = null;
+
+    speedEl.addEventListener("input", () => {
+      speedVal.textContent = Number(speedEl.value).toFixed(2).replace(/\.00$/, ".0");
+    });
+
+    fetch("/voices")
+      .then((r) => r.json())
+      .then((data) => {
+        if (!Array.isArray(data.voices) || !data.voices.length) return;
+        voiceEl.innerHTML = "";
+        data.voices.forEach((v) => {
+          const opt = document.createElement("option");
+          opt.value = v;
+          opt.textContent = v;
+          if (v === data.default_voice) opt.selected = true;
+          voiceEl.appendChild(opt);
+        });
+      })
+      .catch(() => {});
+
+    speakBtn.addEventListener("click", async () => {
+      const text = textEl.value.trim();
+      if (!text) return;
+      speakBtn.disabled = true;
+      statusEl.className = "status";
+      statusEl.textContent = "Synthesizing...";
+      const t0 = performance.now();
+
+      try {
+        const headers = { "Content-Type": "application/json" };
+        if (keyEl.value.trim()) headers["X-API-Key"] = keyEl.value.trim();
+
+        const res = await fetch("/tts", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            text,
+            voice: voiceEl.value,
+            speed: Number(speedEl.value),
+          }),
+        });
+
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.error || `HTTP ${res.status}`);
+        }
+
+        const blob = await res.blob();
+        if (currentUrl) URL.revokeObjectURL(currentUrl);
+        currentUrl = URL.createObjectURL(blob);
+
+        player.src = currentUrl;
+        player.style.display = "block";
+        player.play().catch(() => {});
+
+        dlLink.href = currentUrl;
+        dlLink.download = `${voiceEl.value}.wav`;
+        dlLink.style.display = "inline-block";
+
+        const ms = Math.round(performance.now() - t0);
+        statusEl.textContent = `Done in ${ms} ms (${Math.round(blob.size / 1024)} KB WAV).`;
+      } catch (e) {
+        statusEl.className = "status error";
+        statusEl.textContent = e.message || "Failed to generate speech.";
+      } finally {
+        speakBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
